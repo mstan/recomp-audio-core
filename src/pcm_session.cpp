@@ -34,7 +34,8 @@ struct RecompAudioPacketSession {
   std::atomic_uint32_t queued_frames{0};
   std::atomic_uint64_t submit_ns{0};
   uint32_t rate = 0, channels = 0;
-  bool paced = false, priming = false, reported_overflow = false;
+  bool paced = false, priming = false, recovering = false,
+       reported_overflow = false;
   uint64_t next_sequence = 0;
   RecompAudioPacketObserver observer{};
   uint64_t now() const {
@@ -234,6 +235,7 @@ extern "C" void recomp_audio_packet_discard(RecompAudioPacketSession *q,
     q->advance();
   }
   q->priming = q->paced;
+  q->recovering = false;
   q->queued_frames.store(0, std::memory_order_relaxed);
 }
 extern "C" void
@@ -248,6 +250,7 @@ recomp_audio_packet_discard_notify(RecompAudioPacketSession *q, void *user,
     q->advance();
   }
   q->priming = q->paced;
+  q->recovering = false;
   q->queued_frames.store(0, std::memory_order_relaxed);
 }
 extern "C" uint32_t
@@ -264,6 +267,22 @@ recomp_audio_packet_read_position(const RecompAudioPacketSession *q) {
 }
 extern "C" int recomp_audio_packet_priming(const RecompAudioPacketSession *q) {
   return q ? q->priming : 0;
+}
+extern "C" int recomp_audio_packet_finish_pull(RecompAudioPacketSession *q,
+                                               uint32_t requested_frames,
+                                               uint32_t available_frames,
+                                               int observed) {
+  if (!q || !q->paced)
+    return 0;
+  const bool recovering = q->recovering;
+  if (q->priming)
+    return 1 | (recovering ? 2 : 0);
+  const bool shortage = observed && requested_frames > available_frames;
+  q->priming = shortage;
+  q->recovering = shortage;
+  // The pull which exposed a shortage remains non-priming in observations.
+  // The release of a recovered reserve belongs to the recovery it completes.
+  return (recovering && !shortage ? 1 : 0) | (recovering ? 2 : 0);
 }
 
 extern "C" RecompAudioPull

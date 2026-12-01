@@ -168,6 +168,20 @@ impl<O: PacketObserver> Consumer<O> {
     pub fn priming(&self) -> bool {
         unsafe { native::recomp_audio_packet_priming(self.queue.ptr.as_ptr()) != 0 }
     }
+    /// Returns (intentional priming, recovering) for this completed device pull.
+    /// Pass None when rates or frame counts cannot be observed reliably.
+    pub fn finish_pull(&mut self, frames: Option<(u32, u32)>) -> (bool, bool) {
+        let (requested, available) = frames.unwrap_or_default();
+        let flags = unsafe {
+            native::recomp_audio_packet_finish_pull(
+                self.queue.ptr.as_ptr(),
+                requested,
+                available,
+                frames.is_some() as c_int,
+            )
+        };
+        (flags & 1 != 0, flags & 2 != 0)
+    }
     pub fn consume(&mut self, use_packet: impl for<'a> FnOnce(&'a PacketView<'a>)) -> bool {
         let mut packet = MaybeUninit::<native::Packet>::uninit();
         if unsafe { native::recomp_audio_packet_peek(self.queue.ptr.as_ptr(), packet.as_mut_ptr()) }
