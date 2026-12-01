@@ -52,7 +52,11 @@ PCM delivery and output-session ownership. The packet profile retains a bounded
 single-producer/single-consumer queue, drop-new overflow, timestamp pruning that
 keeps the last block, and one device pull plus 20 ms of PCM for paced startup.
 It allocates its fixed store once and copies each accepted producer block once;
-consumption borrows that slot directly until release. Clear restores priming.
+consumption borrows that slot directly until release. Clear restores startup
+priming and resets recovery. The consumer calls `recomp_audio_packet_finish_pull`
+once after each completed device pull; only measured unit-rate shortages start
+reserve collection for following pulls. The shortage itself remains counted;
+unpaced or unobserved pulls do not initiate recovery.
 
 The output owner opens a paused stream, sets saved gain before resume, preserves
 the prior playback on failed replacement, serializes clear against callbacks,

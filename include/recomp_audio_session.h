@@ -106,6 +106,13 @@ uint32_t recomp_audio_packet_queued_frames(const RecompAudioPacketSession *);
 uint64_t recomp_audio_packet_take_submit_ns(RecompAudioPacketSession *);
 size_t recomp_audio_packet_read_position(const RecompAudioPacketSession *);
 int recomp_audio_packet_priming(const RecompAudioPacketSession *);
+/* Consumer-only, once after each device pull. observed means both frame counts
+ * describe a measured unit-rate pull. A paced shortage re-primes subsequent
+ * pulls; unpaced and unobserved pulls never initiate recovery. Return bits:
+ * 1 = intentional priming/recovery release, 2 = part of an active recovery. */
+int recomp_audio_packet_finish_pull(RecompAudioPacketSession *,
+                                    uint32_t requested_frames,
+                                    uint32_t available_frames, int observed);
 
 typedef struct {
   int32_t source_hz, destination_hz;

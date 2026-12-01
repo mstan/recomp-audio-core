@@ -146,6 +146,12 @@ unsafe extern "C" {
     pub fn recomp_audio_packet_take_submit_ns(session: *mut PacketSession) -> u64;
     pub fn recomp_audio_packet_read_position(session: *const PacketSession) -> usize;
     pub fn recomp_audio_packet_priming(session: *const PacketSession) -> c_int;
+    pub fn recomp_audio_packet_finish_pull(
+        session: *mut PacketSession,
+        requested_frames: u32,
+        available_frames: u32,
+        observed: c_int,
+    ) -> c_int;
     pub fn recomp_audio_output_create(backend: *const Backend) -> *mut OutputSession;
     pub fn recomp_audio_output_destroy(session: *mut OutputSession);
     pub fn recomp_audio_output_open(
