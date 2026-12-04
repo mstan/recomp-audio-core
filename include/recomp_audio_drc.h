@@ -86,6 +86,18 @@ typedef struct rab_bridge {
 
     /* controller */
     double cur_step;        /* current source frames consumed per output frame */
+
+    /* GBA production-rate estimate, in source frames per host frame. The host
+     * device consumes on its own crystal; when the emulator renders below real
+     * time it also produces fewer frames per wall second. A fixed clamp cannot
+     * follow that, so profile 2 measures the delivered rate over 250 ms and
+     * makes it the resampler baseline; the fill servo then only trims. */
+    double   rate_est;
+    uint64_t rate_seen;
+    double   rate_acc;
+    uint64_t rate_frames_acc;
+    uint64_t rate_silent_frames;
+    int      rate_suspect;
     double err_lp;          /* low-passed normalized error                     */
     double corr;            /* current (slew-limited) correction               */
 
@@ -276,6 +288,12 @@ void rab_reset(rab_bridge *b) {
      * computed and the cursor would never advance. */
     b->out_pos  = (double)(b->half - 1);
     b->cur_step = b->cfg.source_rate / b->cfg.host_rate;
+    b->rate_est = b->cfg.source_rate / b->cfg.host_rate;
+    b->rate_seen = 0;
+    b->rate_acc = 0.0;
+    b->rate_frames_acc = 0;
+    b->rate_silent_frames = 0;
+    b->rate_suspect = 0;
     b->err_lp   = 0.0;
     b->corr     = 0.0;
     b->gain     = 0.0;
@@ -347,12 +365,10 @@ int rab_try_push_prepared(rab_bridge *b, const float *in, int frames) {
     return 1;
 }
 
-static void rab__update_controller(rab_bridge *b) {
+static void rab__update_controller(rab_bridge *b, int frames) {
     rab_config *c = &b->cfg;
     double fill_ms = rab_fill_ms(b);
     b->stats.last_fill_ms = fill_ms;
-
-    if (!b->primed && fill_ms >= b->prime_ms) b->primed = 1;
 
     /* one control update per pull; low-pass the normalized error. Use the pull
      * block duration as dt (approx via host_rate is unnecessary here -- we fold
@@ -362,8 +378,15 @@ static void rab__update_controller(rab_bridge *b) {
         fill_ms < c->target_ms + c->deadband_ms) {
         err = 0.0; /* deadband */
     }
-    /* smoothing alpha: assume ~one update per host audio block (~10ms typical). */
+    /* Use the actual callback duration for profile 2. The fixed 12 ms made the
+     * loop filter and slew 30% slow for a 15.6 ms callback and 75% slow for a
+     * 21.3 ms one, lengthening every convergence and recovery. */
     double dt_ms = 12.0;
+    if (b->cfg.delivery_profile == 2 && frames > 0 && c->host_rate > 0.0) {
+        dt_ms = 1000.0 * (double)frames / c->host_rate;
+        if (dt_ms < 1.0) dt_ms = 1.0;
+        if (dt_ms > 50.0) dt_ms = 50.0;
+    }
     double alpha = dt_ms / (c->err_lp_ms + dt_ms);
     b->err_lp += alpha * (err - b->err_lp);
 
@@ -378,8 +401,11 @@ static void rab__update_controller(rab_bridge *b) {
     if (d < -slew) d = -slew;
     b->corr += d;
 
-    /* A high queue (positive error) must be consumed FASTER -> larger step. */
-    b->cur_step = (c->source_rate / c->host_rate) * (1.0 + b->corr);
+    /* A high queue (positive error) must be consumed FASTER -> larger step.
+     * The measured production rate is the baseline, so a slow renderer is
+     * followed continuously instead of draining the ring by a fraction of a
+     * percent at a time. */
+    b->cur_step = b->rate_est * (1.0 + b->corr);
     b->stats.last_correction = b->corr;
 }
 
@@ -516,7 +542,33 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
 
 void rab_pull(rab_bridge *b, int16_t *out, int frames) {
     int ch = b->cfg.channels;
-    rab__update_controller(b);
+    /* Prime on entry: the servo now updates after the callback, so deciding
+     * priming there would silence the first callback of every session. */
+    if (!b->primed && rab_fill_ms(b) >= b->prime_ms) b->primed = 1;
+    if (b->cfg.delivery_profile == 2 && frames > 0) {
+        const double nominal = b->cfg.source_rate / b->cfg.host_rate;
+        const uint64_t now = b->in_count;
+        const double produced = (double)(now - b->rate_seen);
+        if (now != b->rate_seen) b->rate_silent_frames = 0;
+        else b->rate_silent_frames += (uint64_t)frames;
+        if (b->concealing ||
+            b->rate_silent_frames > (uint64_t)(b->cfg.host_rate / 20.0))
+            b->rate_suspect = 1;
+        b->rate_seen = now;
+        b->rate_acc += produced;
+        b->rate_frames_acc += (uint64_t)frames;
+        if (b->rate_frames_acc >= (uint64_t)(b->cfg.host_rate / 4.0)) {
+            if (!b->rate_suspect) {
+                double inst = b->rate_acc / (double)b->rate_frames_acc;
+                if (inst > nominal * 1.10) inst = nominal * 1.10;
+                if (inst < nominal * 0.75) inst = nominal * 0.75;
+                b->rate_est += 0.5 * (inst - b->rate_est);
+            }
+            b->rate_acc = 0.0;
+            b->rate_frames_acc = 0;
+            b->rate_suspect = 0;
+        }
+    }
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
     double step  = b->cur_step;
@@ -527,8 +579,18 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
      * the small ratio servo can take seconds to rebuild the target cushion.
      * Hold the read cursor through one refill instead. This changes device
      * recovery only: no generated samples or guest frames are skipped. */
-    int recovering = b->cfg.delivery_profile == 0 && b->concealing &&
-        (double)b->in_count - b->out_pos < b->cfg.target_ms * b->cfg.source_rate / 1000.0;
+    /* Hold through one refill until the cushion that will remain after the
+     * next callback is back at target, not merely until the pre-pull fill is
+     * non-empty. Without the callback quantum the first live pull immediately
+     * spends the whole rebuilt cushion and the ring parks quantum-below
+     * target, which the old 0.5% servo then needed seconds to correct. */
+    const double quantum_ms = (frames > 0 && b->cfg.host_rate > 0.0)
+                                  ? 1000.0 * (double)frames / b->cfg.host_rate
+                                  : 0.0;
+    int recovering = (b->cfg.delivery_profile == 0 ||
+                      b->cfg.delivery_profile == 2) && b->concealing &&
+        (double)b->in_count - b->out_pos <
+            (b->cfg.target_ms + quantum_ms) * b->cfg.source_rate / 1000.0;
 
     for (int f = 0; f < frames; ++f) {
         int64_t i   = (int64_t)floor(b->out_pos);
@@ -621,6 +683,12 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
         }
     }
     b->stats.pulled_frames += (uint64_t)frames;
+
+    /* Update the servo from the cushion that remains after this callback, not
+     * the one it started with. Targeting the pre-pull fill parked the steady
+     * minimum one callback quantum below the declared target (15.6 ms at
+     * 65536/1024, 21.3 ms at 48000/1024). */
+    rab__update_controller(b, frames);
 }
 
 void rab_get_stats(const rab_bridge *b, rab_stats *out) { *out = b->stats; }

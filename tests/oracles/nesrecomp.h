@@ -274,8 +274,6 @@ static void rab__update_controller(rab_bridge *b) {
     double fill_ms = rab_fill_ms(b);
     b->stats.last_fill_ms = fill_ms;
 
-    if (!b->primed && fill_ms >= b->prime_ms) b->primed = 1;
-
     /* one control update per pull; low-pass the normalized error. Use the pull
      * block duration as dt (approx via host_rate is unnecessary here -- we fold
      * the time constant into a per-update smoothing alpha sized for ~10-20ms). */
@@ -355,7 +353,9 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
 
 void rab_pull(rab_bridge *b, int16_t *out, int frames) {
     int ch = b->cfg.channels;
-    rab__update_controller(b);
+    /* Prime on entry: the servo now updates after the callback, so deciding
+     * priming there would silence the first callback of every session. */
+    if (!b->primed && rab_fill_ms(b) >= b->prime_ms) b->primed = 1;
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
     double step  = b->cur_step;
@@ -445,6 +445,10 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
         }
     }
     b->stats.pulled_frames += (uint64_t)frames;
+
+    /* Update the servo from the cushion that remains after this callback, not
+     * the one it started with. */
+    rab__update_controller(b);
 }
 
 void rab_get_stats(const rab_bridge *b, rab_stats *out) { *out = b->stats; }
