@@ -275,6 +275,28 @@ static void lifecycle() {
   assert(recomp_audio_observe_pull(&info, 2048, &unit).reason ==
          RECOMP_AUDIO_PRIOR_RATE_UNOBSERVED);
 }
+static void push_lifecycle() {
+  Backend b;
+  auto backend = b.api();
+  backend.sink.info = nullptr;
+  backend.sink.put = nullptr;
+  auto *out = recomp_audio_output_create(&backend);
+  assert(out);
+  Source bad{&b}, push{&b};
+  assert(!recomp_audio_output_open(out, 48000, 2, bad.api()));
+  assert(bad.destroys == 1 && !bad.closes);
+  auto source = push.api();
+  source.fill = nullptr;
+  source.observe_pull = nullptr;
+  assert(recomp_audio_output_open(out, 48000, 2, source));
+  auto *stream = static_cast<Backend::Stream *>(recomp_audio_output_stream(out));
+  assert(stream && !stream->callback && !stream->user);
+  assert(!push.fill && !push.pulls);
+  assert(recomp_audio_output_clear(out) && push.clears == 1);
+  recomp_audio_output_destroy(out);
+  assert(push.closes == 1 && push.destroys == 1 && b.detach_count == 1 &&
+         b.destroy_count == 1);
+}
 static void concurrent() {
   auto *q = recomp_audio_packet_create(48000, 2, 0, nullptr);
   assert(q);
@@ -316,5 +338,6 @@ int main() {
   packets();
   pacing();
   lifecycle();
+  push_lifecycle();
   concurrent();
 }

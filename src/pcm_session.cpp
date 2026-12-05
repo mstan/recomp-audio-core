@@ -372,7 +372,7 @@ struct RecompAudioOutputSession {
 };
 extern "C" RecompAudioOutputSession *
 recomp_audio_output_create(const RecompAudioBackend *b) {
-  if (!b || !b->sink.info || !b->sink.put || !b->open || !b->resume ||
+  if (!b || !b->open || !b->resume ||
       !b->set_gain || !b->gain || !b->lock || !b->unlock || !b->clear ||
       !b->detach || !b->destroy)
     return nullptr;
@@ -394,12 +394,16 @@ extern "C" int recomp_audio_output_open(RecompAudioOutputSession *out,
     return 0;
   }
   p->source = source;
-  if (!out || !source.fill || !rate || rate > INT32_MAX || !channels ||
+  if (!out || !rate || rate > INT32_MAX || !channels ||
       channels > 2)
     return 0;
   p->backend = out->backend;
   auto &b = p->backend;
-  p->stream = b.open(b.sink.user, rate, channels, Playback::fill, p.get());
+  if (source.fill && (!b.sink.info || !b.sink.put))
+    return 0;
+  p->stream = b.open(b.sink.user, rate, channels,
+                     source.fill ? Playback::fill : nullptr,
+                     source.fill ? p.get() : nullptr);
   if (!p->stream || !b.set_gain(b.sink.user, p->stream, b.gain(b.sink.user)) ||
       !b.resume(b.sink.user, p->stream))
     return 0;

@@ -138,13 +138,19 @@ typedef struct {
 } RecompAudioBackend;
 typedef struct {
   void *user;
+  /* NULL selects caller-fed push playback. The backend opens without a pull
+   * callback; its native stream and sample format remain caller-owned. This
+   * shares lifecycle/clear/teardown without converting already-produced PCM. */
   void (*fill)(void *, void *stream, size_t requested_samples);
   void (*observe_pull)(void *, const RecompAudioPull *);
   void (*discard)(void *, int reason);
   void (*destroy)(void *);
 } RecompAudioSource;
 /* Owner-thread API. Source ownership transfers on every open, including error.
- * Failed replacement leaves the previous playback alive. No worker is added. */
+ * Failed replacement leaves the previous playback alive. No worker is added.
+ * sink.info/put are required for pull sources only. For NULL source.fill,
+ * backend.open receives NULL callback/user and no pull observations are made.
+ * The caller serializes native-stream writes with clear/replacement/close. */
 RecompAudioOutputSession *
 recomp_audio_output_create(const RecompAudioBackend *);
 void recomp_audio_output_destroy(RecompAudioOutputSession *);

@@ -72,6 +72,14 @@ separate contracts and interfaces. The native session has no SDL or GPL source
 dependency. Optional backends retain their own licenses and must remain separate
 from this MIT target.
 
+Already-produced native PCM can use the same output lifecycle with
+`RecompAudioSource.fill == NULL`. The backend then receives no pull callback;
+the caller feeds its native stream in its existing format, including F32,
+without introducing S16 conversion, a queue, resampling or clock correction.
+Only pull sources require `sink.info` and `sink.put`; all lifecycle callbacks,
+ownership transfer and failed-replacement behavior are unchanged. The caller
+serializes stream writes with clear/replacement/close.
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
@@ -99,8 +107,10 @@ The shared implementation retains the pinned Genesis code except for the
 explicit legacy-NES policy, config validation and extraction wrapper. No
 previously rejected synthesis-to-device pipeline replacement is included.
 
-The code is covered by the included PolyForm Noncommercial License 1.0.0.
-Donor permission grants are retained in `licenses/`. No game images, assets,
+The default core and session targets are MIT; see `LICENSE` and
+`LICENSE-SCOPE.md`. Optional Aurora GPL-profile sources retain their separate
+terms and are excluded from those targets. Donor permission grants remain in
+`licenses/`. No game images, assets,
 firmware, captures or generated guest source are distributed here.
 
 ## Used by
