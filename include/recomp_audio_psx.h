@@ -27,12 +27,36 @@
 #ifndef RECOMP_AUDIO_PSX_H
 #define RECOMP_AUDIO_PSX_H
 
+#define RECOMP_AUDIO_PSX_HAS_FAST_RESUME 1
+
 #include <stdint.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct rap_bridge;
+typedef enum {
+    RAP_DIAGNOSTIC_PULL,
+    RAP_DIAGNOSTIC_OVERFLOW,
+    RAP_DIAGNOSTIC_UNDERRUN,
+    RAP_DIAGNOSTIC_RESUME
+} rap_diagnostic_kind;
+
+typedef struct {
+    rap_diagnostic_kind kind;
+    int frames;
+    double fill_before_ms;
+    double fill_after_ms;
+    uint64_t dropped_frames;
+} rap_diagnostic_event;
+
+/* Optional observer, called synchronously on the push or pull caller's thread.
+ * It must not modify/re-enter the bridge. Clocks, logging and rate limiting
+ * belong to the consumer; the default null hook does no diagnostic work. */
+typedef void (*rap_diagnostic_hook)(void *user, const struct rap_bridge *bridge,
+                                    const rap_diagnostic_event *event);
 
 typedef struct {
     int    channels;        /* 1 or 2                                          */
@@ -52,6 +76,11 @@ typedef struct {
     double deadband_ms;     /* +/- band around target with no correction (1.0)  */
     double em_low_ms;       /* below this = underrun emergency (default 12)     */
     double em_high_ms;      /* above this = overflow emergency (default 235)    */
+    double fast_resume_ms;  /* default 0: re-prime at target_ms. A positive
+                              reserve below target applies only after underrun;
+                              startup and a depleted sink keep full priming. */
+    rap_diagnostic_hook diagnostic;
+    void *diagnostic_user;
 } rap_config;
 
 typedef struct {
@@ -84,6 +113,7 @@ typedef struct rap_bridge {
     /* fade / emergency */
     double gain;            /* 0..1 smooth gate for startup/underrun           */
     int    primed;          /* set once fill first reaches target              */
+    int    rearm_fast;      /* an underrun enables the optional resume reserve */
     float  last_out[2];     /* last emitted sample per channel (for holds)     */
 
     /* Host-only declick join after intentional output discard, not a queue. */
@@ -169,6 +199,28 @@ void rap_config_defaults(rap_config *c) {
     c->deadband_ms    = 1.0;
     c->em_low_ms      = 12.0;
     c->em_high_ms     = 235.0;
+    c->fast_resume_ms = 0.0;
+    c->diagnostic = NULL;
+    c->diagnostic_user = NULL;
+}
+
+static double rap__prime_ms(const rap_bridge *b) {
+    const double fast = b->cfg.fast_resume_ms;
+    if (b->rearm_fast && fast > 0.0 && fast < b->cfg.target_ms) return fast;
+    return b->cfg.target_ms;
+}
+
+static void rap__diagnostic(rap_bridge *b, rap_diagnostic_kind kind, int frames,
+                            double fill_before_ms, uint64_t dropped) {
+    if (b->cfg.diagnostic) {
+        rap_diagnostic_event event;
+        event.kind = kind;
+        event.frames = frames;
+        event.fill_before_ms = fill_before_ms;
+        event.fill_after_ms = rap_fill_ms(b);
+        event.dropped_frames = dropped;
+        b->cfg.diagnostic(b->cfg.diagnostic_user, b, &event);
+    }
 }
 
 int rap_init(rap_bridge *b, const rap_config *cfg) {
@@ -246,6 +298,8 @@ double rap_fill_ms(const rap_bridge *b) {
 
 void rap_push(rap_bridge *b, const int16_t *in, int frames) {
     int ch = b->cfg.channels;
+    const uint64_t drops_before = b->stats.overflow_drops;
+    const double fill_before_ms = b->cfg.diagnostic ? rap_fill_ms(b) : 0.0;
     /* Track fill incrementally — the old per-frame (in_count - out_pos)
      * recompute sat under SDL_LockAudioDevice for every SPU sample and
      * correlated with MotK's post-XA FPS cliff. */
@@ -275,6 +329,9 @@ void rap_push(rap_bridge *b, const int16_t *in, int frames) {
         fill += 1.0;
     }
     b->stats.pushed_frames += (uint64_t)frames;
+    if (b->stats.overflow_drops != drops_before)
+        rap__diagnostic(b, RAP_DIAGNOSTIC_OVERFLOW, frames, fill_before_ms,
+                        b->stats.overflow_drops - drops_before);
 }
 
 static void rap__update_controller(rap_bridge *b, int pull_frames) {
@@ -282,7 +339,10 @@ static void rap__update_controller(rap_bridge *b, int pull_frames) {
     double fill_ms = rap_fill_ms(b);
     b->stats.last_fill_ms = fill_ms;
 
-    if (!b->primed && fill_ms >= c->target_ms) b->primed = 1;
+    if (!b->primed && fill_ms >= rap__prime_ms(b)) {
+        b->primed = 1;
+        b->rearm_fast = 0;
+    }
 
     /* One control update per pull. Use the callback's REAL duration: assuming
      * 12 ms made integral gain and slew run more than twice as fast with common
@@ -334,6 +394,7 @@ void rap_resume_after_sink(rap_bridge *b) {
     const int64_t newest_needed = (int64_t)floor(b->out_pos) + b->half;
     const int playable = b->primed && newest_needed < (int64_t)b->in_count;
     if (!playable) b->primed = 0;
+    b->rearm_fast = 0;  /* depleted sink resumes still require the full target */
     b->resume_left = b->resume_total = 0;
     if (playable && b->in_count) {
         const int64_t last = (int64_t)((b->in_count - 1u) % (uint64_t)b->cap);
@@ -349,7 +410,12 @@ void rap_resume_after_sink(rap_bridge *b) {
 
 void rap_pull(rap_bridge *b, int16_t *out, int frames) {
     int ch = b->cfg.channels;
+    const int was_primed = b->primed;
+    const double fill_before_ms = b->cfg.diagnostic ? rap_fill_ms(b) : 0.0;
+    rap__diagnostic(b, RAP_DIAGNOSTIC_PULL, frames, fill_before_ms, 0);
     rap__update_controller(b, frames);
+    if (!was_primed && b->primed)
+        rap__diagnostic(b, RAP_DIAGNOSTIC_RESUME, frames, fill_before_ms, 0);
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
     double step  = b->cur_step;
@@ -387,6 +453,9 @@ void rap_pull(rap_bridge *b, int16_t *out, int frames) {
                  * intentional startup/refill silence is not another underrun. */
                 b->stats.underrun_events++;
                 b->primed = 0;
+                b->rearm_fast = 1;
+                rap__diagnostic(b, RAP_DIAGNOSTIC_UNDERRUN, frames,
+                                fill_before_ms, 0);
             }
         }
 
