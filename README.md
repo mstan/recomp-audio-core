@@ -132,3 +132,11 @@ Public repositories that pin this core as a submodule today:
 <p align="center">
   <a href="https://discord.gg/Ad9BwSzctP"><img src=".github/raid-discord.png" alt="Join the Retro AI Development (R.A.I.D.) Discord" width="200"></a>
 </p>
+
+The PSX bridge keeps its existing priming behavior with `fast_resume_ms = 0`
+(the default). A positive reserve below `target_ms` applies only after a real
+underrun; startup and a depleted intentional sink still prime at the full
+target, using the existing fade-in. The optional `diagnostic` callback observes
+pull, overflow, underrun and resume events on their caller threads. It is null
+by default; consumers own clocks, formatting and rate limiting. An observer
+must not re-enter or modify the bridge.
